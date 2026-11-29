@@ -454,6 +454,38 @@ SELECT cube_to_string(cube_inter(c, c)) FROM t_bounds;
 SELECT cube_distance(c, c) FROM t_bounds;
 DROP TABLE t_bounds;
 
+# A distance too large for a DOUBLE is an error, not 0, which would rank the
+# farthest cube as the nearest.
+CREATE TABLE t_far (a `cube`(1) NOT NULL, b `cube`(1) NOT NULL);
+INSERT INTO t_far VALUES ('(1.7e308)', '(-1.7e308)');
+--error 3200
+SELECT cube_distance(a, b) FROM t_far;
+--error 3200
+SELECT cube_taxicab_distance(a, b) FROM t_far;
+--error 3200
+SELECT cube_chebyshev_distance(a, b) FROM t_far;
+DROP TABLE t_far;
+CREATE TABLE t_far (a `cube`(2) NOT NULL, b `cube`(2) NOT NULL);
+INSERT INTO t_far VALUES ('(1e308, 1e308)', '(0, 0)');
+# The squares overflow, but the L2 distance (about 1.414e308) fits.
+SELECT cube_distance(a, b) FROM t_far;
+--error 3200
+SELECT cube_taxicab_distance(a, b) FROM t_far;
+SELECT cube_chebyshev_distance(a, b) FROM t_far;
+DROP TABLE t_far;
+CREATE TABLE t_far (a `cube`(2) NOT NULL, b `cube`(2) NOT NULL);
+INSERT INTO t_far VALUES ('(1.3e308, 1.3e308)', '(0, 0)');
+# The L2 distance (about 1.84e308) does not fit.
+--error 3200
+SELECT cube_distance(a, b) FROM t_far;
+DROP TABLE t_far;
+
+# Gaps whose squares underflow still give the distance, not 0.
+CREATE TABLE t_near (a `cube`(2) NOT NULL, b `cube`(2) NOT NULL);
+INSERT INTO t_near VALUES ('(1e-200, 1e-200)', '(0, 0)');
+SELECT cube_distance(a, b) FROM t_near;
+DROP TABLE t_near;
+
 # Aggregate over a full-width cube(3) column — cube_agg_accumulate loops on
 # ndim; with a corrupt ndim this would write past ll[100].
 CREATE TABLE t_agg_bounds (c `cube`(3) NOT NULL);
