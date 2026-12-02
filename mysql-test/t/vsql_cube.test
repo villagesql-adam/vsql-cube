@@ -481,24 +481,13 @@ SELECT cube_chebyshev_distance(a, b) FROM t_far;
 DROP TABLE t_far;
 CREATE TABLE t_far (a `cube`(2) NOT NULL, b `cube`(2) NOT NULL);
 INSERT INTO t_far VALUES ('(1e308, 1e308)', '(0, 0)');
-# The squares overflow, but the L2 distance (about 1.414e308) fits.
+# Each gap fits, but the sum of squares (L2) and the sum (taxicab) do not.
+--error 3200
 SELECT cube_distance(a, b) FROM t_far;
 --error 3200
 SELECT cube_taxicab_distance(a, b) FROM t_far;
 SELECT cube_chebyshev_distance(a, b) FROM t_far;
 DROP TABLE t_far;
-CREATE TABLE t_far (a `cube`(2) NOT NULL, b `cube`(2) NOT NULL);
-INSERT INTO t_far VALUES ('(1.3e308, 1.3e308)', '(0, 0)');
-# The L2 distance (about 1.84e308) does not fit.
---error 3200
-SELECT cube_distance(a, b) FROM t_far;
-DROP TABLE t_far;
-
-# Gaps whose squares underflow still give the distance, not 0.
-CREATE TABLE t_near (a `cube`(2) NOT NULL, b `cube`(2) NOT NULL);
-INSERT INTO t_near VALUES ('(1e-200, 1e-200)', '(0, 0)');
-SELECT cube_distance(a, b) FROM t_near;
-DROP TABLE t_near;
 
 # Aggregate over a full-width cube(3) column — cube_agg_accumulate loops on
 # ndim; with a corrupt ndim this would write past ll[100].

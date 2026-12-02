@@ -1368,14 +1368,16 @@ void cube_distance_impl(CustomArg a_arg, CustomArg b_arg, RealResult r) {
     cube_from_buf(as.data(), a_slots, &a);
     cube_from_buf(bs.data(), b_slots, &b);
     int nd = max_dim(a, b);
-    // hypot, not sqrt of a sum of squares: g * g overflows past about 1.3e154
-    // and underflows to 0 below about 1e-162, although the distance fits.
-    double d = 0.0;
+    // The R-tree ranks by this same sum of squares (MetricL2 in cube_rtree.cc),
+    // so a full scan and an index scan order rows alike. A distance past about
+    // 1.3e154 makes the sum inf, which raises the error.
+    double sum = 0.0;
     for (int i = 0; i < nd; i++) {
-      d = std::hypot(d, interval_gap(cube_ll(a, i), cube_ur(a, i),
-                                     cube_ll(b, i), cube_ur(b, i)));
+      double g = interval_gap(cube_ll(a, i), cube_ur(a, i),
+                              cube_ll(b, i), cube_ur(b, i));
+      sum += g * g;
     }
-    set_distance(r, "cube_distance", d);
+    set_distance(r, "cube_distance", sqrt(sum));
   } catch (...) {
     r.error("cube_distance: internal error");
   }

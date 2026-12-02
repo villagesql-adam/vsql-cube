@@ -170,7 +170,7 @@ DROP TABLE t;
 
 ### Distance Functions
 
-These replace PostgreSQL's distance operators (`<->`, `<#>`, `<=>`). For box inputs, distance is 0 if they overlap — measured between nearest faces otherwise. A distance too large for a `DOUBLE` raises an error (`result out of range`).
+These replace PostgreSQL's distance operators (`<->`, `<#>`, `<=>`). For box inputs, distance is 0 if they overlap — measured between nearest faces otherwise. A distance too large for a `DOUBLE` raises an error (`result out of range`); for `cube_distance` the limit is about 1.3e154, because it sums squares.
 
 | Function | Distance metric |
 |----------|----------------|
