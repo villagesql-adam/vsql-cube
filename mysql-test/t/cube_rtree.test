@@ -403,6 +403,41 @@ SELECT COUNT(*) FROM big;
 
 DROP TABLE big;
 
+--echo #
+--echo # One dimension the same in every row: every box has volume 0, so the
+--echo # tree's choices fall back to margins. The index scan must return the
+--echo # same rows as a full scan.
+--echo #
+
+CREATE TABLE flat (
+  id INT PRIMARY KEY,
+  c `cube`(3) NOT NULL
+);
+CREATE INDEX idx_c ON flat (c) USING EXTENDED(vsql_cube.rtree);
+SET SESSION cte_max_recursion_depth = 5000;
+INSERT INTO flat
+WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 5000)
+SELECT i, cube_point_nd(CAST(MOD(i * 7919, 1009) + i / 10000 AS DOUBLE),
+                        CAST(MOD(i * 104729, 1013) + i / 30000 AS DOUBLE), 0)
+FROM s;
+SET SESSION cte_max_recursion_depth = DEFAULT;
+SELECT COUNT(*) FROM flat;
+
+--echo # Expected: 1 for each distance
+--let $q = (500,500,0)
+--let $f = cube_distance
+--eval SELECT COUNT(*) = 10 AS same FROM (SELECT id FROM flat ORDER BY $f(c, '$q') LIMIT 10) a JOIN (SELECT id FROM flat IGNORE INDEX (idx_c) ORDER BY $f(c, '$q') LIMIT 10) b USING (id)
+--let $f = cube_taxicab_distance
+--eval SELECT COUNT(*) = 10 AS same FROM (SELECT id FROM flat ORDER BY $f(c, '$q') LIMIT 10) a JOIN (SELECT id FROM flat IGNORE INDEX (idx_c) ORDER BY $f(c, '$q') LIMIT 10) b USING (id)
+--let $f = cube_chebyshev_distance
+--eval SELECT COUNT(*) = 10 AS same FROM (SELECT id FROM flat ORDER BY $f(c, '$q') LIMIT 10) a JOIN (SELECT id FROM flat IGNORE INDEX (idx_c) ORDER BY $f(c, '$q') LIMIT 10) b USING (id)
+
+--echo # A query point off the plane, and a WHERE filter. Expected: 1
+--let $q = (100,900,5)
+--eval SELECT COUNT(*) = 50 AS same FROM (SELECT id FROM flat WHERE MOD(id, 3) = 0 ORDER BY cube_distance(c, '$q') LIMIT 50) a JOIN (SELECT id FROM flat IGNORE INDEX (idx_c) WHERE MOD(id, 3) = 0 ORDER BY cube_distance(c, '$q') LIMIT 50) b USING (id)
+
+DROP TABLE flat;
+
 UNINSTALL EXTENSION vsql_cube;
 SET PERSIST vsql_allow_preview_extensions = OFF;
 RESET PERSIST vsql_allow_preview_extensions;

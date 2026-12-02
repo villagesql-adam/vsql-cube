@@ -175,20 +175,6 @@ bool operator==(const Box &a, const Box &b) {
   return a.lo == b.lo && a.hi == b.hi;
 }
 
-double margin(const Box &b) {
-  double m = 0.0;
-  for (uint32_t i = 0; i < b.dims(); i++) m += b.hi[i] - b.lo[i];
-  return m;
-}
-
-// Margin of the smallest box holding both a and b, which have equal dims.
-double union_margin(const Box &a, const Box &b) {
-  double m = 0.0;
-  for (uint32_t i = 0; i < a.dims(); i++)
-    m += std::max(a.hi[i], b.hi[i]) - std::min(a.lo[i], b.lo[i]);
-  return m;
-}
-
 void extend(Box &a, const Box &b) {
   for (uint32_t i = 0; i < a.dims(); i++) {
     a.lo[i] = std::min(a.lo[i], b.lo[i]);
@@ -511,118 +497,343 @@ bool same_row_entry(const Geometry &geo, const unsigned char *slot,
                 geo.leaf_slot - kLeafKeyLen) == 0;
 }
 
-// Picks the child of internal node n whose box grows least, by margin, to
-// hold box; ties go to the child with the smaller box.
+// How the R*-tree choices measure a box. VOLUME, the R*-tree's measure, is
+// the product of the extents; it is 0 for points and can overflow or lose
+// precision in many dimensions, and it is 0 for every box when one dimension
+// is the same in every entry. A choice that meets a volume that is not finite,
+// or volumes that are all 0, is made again with MARGIN, the sum of the
+// extents. Either way an empty box (an extent below 0, as for the
+// intersection of disjoint boxes) measures 0.
+enum class Measure { VOLUME, MARGIN };
+
+double box_size(const double *lo, const double *hi, uint32_t dims,
+                Measure measure) {
+  double size = measure == Measure::VOLUME ? 1.0 : 0.0;
+  for (uint32_t i = 0; i < dims; i++) {
+    const double e = hi[i] - lo[i];
+    if (e < 0.0) return 0.0;
+    size = measure == Measure::VOLUME ? size * e : size + e;
+  }
+  return size;
+}
+
+// Size of the intersection of boxes a and b, or -1 if it is empty: stops at
+// the first dimension where the boxes do not meet.
+double intersection_size(const double *a_lo, const double *a_hi,
+                         const double *b_lo, const double *b_hi, uint32_t dims,
+                         Measure measure) {
+  double size = measure == Measure::VOLUME ? 1.0 : 0.0;
+  for (uint32_t i = 0; i < dims; i++) {
+    const double e = std::min(a_hi[i], b_hi[i]) - std::max(a_lo[i], b_lo[i]);
+    if (e < 0.0) return -1.0;
+    size = measure == Measure::VOLUME ? size * e : size + e;
+  }
+  return size;
+}
+
+// Size of the intersection of boxes a and b; 0 if it is empty.
+double overlap_size(const double *a_lo, const double *a_hi, const double *b_lo,
+                    const double *b_hi, uint32_t dims, Measure measure) {
+  const double size = intersection_size(a_lo, a_hi, b_lo, b_hi, dims, measure);
+  return size < 0.0 ? 0.0 : size;
+}
+
+// The boxes of a node's entries, one after the other: entry i spans
+// lo[i * dims + j] to hi[i * dims + j] in dimension j.
+struct BoxArray {
+  uint32_t dims = 0;
+  uint32_t count = 0;
+  std::vector<double> lo;
+  std::vector<double> hi;
+
+  const double *lo_of(uint32_t i) const { return lo.data() + size_t{i} * dims; }
+  const double *hi_of(uint32_t i) const { return hi.data() + size_t{i} * dims; }
+};
+
+// The children the R*-tree compares by overlap, at the level above the leaves.
+constexpr uint32_t kOverlapCandidates = 32;
+
+// choose_subtree() with one measure. Returns false if a size is not finite, or
+// if every size and growth is 0.
+bool choose_subtree_by(const BoxArray &kids, uint8_t level, const Box &box,
+                       Measure measure, uint32_t *pick) {
+  const uint32_t d = kids.dims;
+  const uint32_t n = kids.count;
+  std::vector<double> size(n);
+  std::vector<double> grow(n);
+  std::vector<double> lo(d);
+  std::vector<double> hi(d);
+  bool any_nonzero = false;
+  for (uint32_t c = 0; c < n; c++) {
+    const double *c_lo = kids.lo_of(c);
+    const double *c_hi = kids.hi_of(c);
+    for (uint32_t i = 0; i < d; i++) {
+      lo[i] = std::min(c_lo[i], box.lo[i]);
+      hi[i] = std::max(c_hi[i], box.hi[i]);
+    }
+    size[c] = box_size(c_lo, c_hi, d, measure);
+    grow[c] = box_size(lo.data(), hi.data(), d, measure) - size[c];
+    if (!std::isfinite(size[c]) || !std::isfinite(grow[c])) return false;
+    if (size[c] != 0.0 || grow[c] != 0.0) any_nonzero = true;
+  }
+  // A measure that is 0 for every child cannot tell them apart.
+  if (!any_nonzero) return false;
+
+  // Children by least growth, then smaller size, then position.
+  std::vector<uint32_t> order(n);
+  for (uint32_t c = 0; c < n; c++) order[c] = c;
+  std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+    if (grow[a] != grow[b]) return grow[a] < grow[b];
+    return size[a] < size[b];
+  });
+  if (level != 1) {
+    *pick = order[0];
+    return true;
+  }
+
+  // Above the leaves: of the first candidates, the one whose overlap with all
+  // other children grows least; then least growth, smaller size, position.
+  const uint32_t candidates = std::min(n, kOverlapCandidates);
+  uint32_t best = order[0];
+  double best_overlap = std::numeric_limits<double>::infinity();
+  for (uint32_t j = 0; j < candidates; j++) {
+    const uint32_t c = order[j];
+    const double *c_lo = kids.lo_of(c);
+    const double *c_hi = kids.hi_of(c);
+    for (uint32_t i = 0; i < d; i++) {
+      lo[i] = std::min(c_lo[i], box.lo[i]);
+      hi[i] = std::max(c_hi[i], box.hi[i]);
+    }
+    double before = 0.0;
+    double after = 0.0;
+    for (uint32_t o = 0; o < n; o++) {
+      if (o == c) continue;
+      // A child the enlarged box does not meet does not meet the candidate
+      // either: it adds 0 to both sums.
+      const double grown = intersection_size(lo.data(), hi.data(),
+                                             kids.lo_of(o), kids.hi_of(o), d,
+                                             measure);
+      if (grown < 0.0) continue;
+      after += grown;
+      before += overlap_size(c_lo, c_hi, kids.lo_of(o), kids.hi_of(o), d,
+                             measure);
+    }
+    const double overlap = after - before;
+    if (!std::isfinite(overlap)) return false;
+    if (j == 0 || overlap < best_overlap ||
+        (overlap == best_overlap &&
+         (grow[c] < grow[best] ||
+          (grow[c] == grow[best] && size[c] < size[best])))) {
+      best = c;
+      best_overlap = overlap;
+    }
+  }
+  *pick = best;
+  return true;
+}
+
+// Picks the child of internal node n to insert box under, as the R*-tree
+// does: above the leaves, the child whose overlap with its siblings grows
+// least, among the kOverlapCandidates children whose own size grows least;
+// higher up, the child whose size grows least. Ties go to the smaller child,
+// then the earlier one.
 uint32_t choose_subtree(const Geometry &geo, const Node &n, const Box &box) {
-  uint32_t best = 0;
-  double best_grow = std::numeric_limits<double>::infinity();
-  double best_margin = std::numeric_limits<double>::infinity();
-  for (uint32_t i = 0; i < n.count; i++) {
-    const Box b = node_entry_box(geo, n.slot(i));
-    const double m = margin(b);
-    const double grow = union_margin(b, box) - m;
-    if (grow < best_grow || (grow == best_grow && m < best_margin)) {
-      best = i;
-      best_grow = grow;
-      best_margin = m;
+  BoxArray kids;
+  kids.dims = geo.dims;
+  kids.count = n.count;
+  kids.lo.resize(size_t{n.count} * geo.dims);
+  kids.hi.resize(size_t{n.count} * geo.dims);
+  for (uint32_t c = 0; c < n.count; c++) {
+    const unsigned char *p = n.slot(c) + kNodeBox;
+    for (uint32_t i = 0; i < geo.dims; i++) {
+      kids.lo[size_t{c} * geo.dims + i] = get_double(p + 8 * i);
+      kids.hi[size_t{c} * geo.dims + i] =
+          get_double(p + 8 * (size_t{geo.dims} + i));
     }
   }
-  return best;
+  uint32_t pick = 0;
+  if (!choose_subtree_by(kids, n.level, box, Measure::VOLUME, &pick))
+    (void)choose_subtree_by(kids, n.level, box, Measure::MARGIN, &pick);
+  return pick;
 }
 
-// Guttman's quadratic split, with box margin in place of area: margins stay
-// meaningful for points and in many dimensions, where volumes are 0 or
-// overflow. Returns the group (0 or 1) of each box; each group gets at least
-// min_fill boxes.
-std::vector<uint8_t> quadratic_split(const std::vector<Box> &boxes,
-                                     uint32_t min_fill) {
-  const uint32_t n = static_cast<uint32_t>(boxes.size());
-  std::vector<double> margins(n);
-  for (uint32_t i = 0; i < n; i++) margins[i] = margin(boxes[i]);
+// Minimum share of a node's capacity that each half of a split gets.
+constexpr double kMinFill = 0.40;
 
-  // Seeds: the pair that wastes most when put in one box.
-  uint32_t seed[2] = {0, 1};
-  double worst = -std::numeric_limits<double>::infinity();
-  for (uint32_t i = 0; i < n; i++) {
-    for (uint32_t j = i + 1; j < n; j++) {
-      const double waste =
-          union_margin(boxes[i], boxes[j]) - margins[i] - margins[j];
-      if (waste > worst) {
-        worst = waste;
-        seed[0] = i;
-        seed[1] = j;
+// One ordering of the entries of a node being split, with the box of every
+// prefix (pre_lo/pre_hi at k - 1: the first k entries) and every suffix
+// (suf_lo/suf_hi at k: the entries from k on).
+struct SplitOrder {
+  std::vector<uint32_t> order;
+  BoxArray pre;
+  BoxArray suf;
+};
+
+void sweep(const BoxArray &boxes, SplitOrder &s) {
+  const uint32_t d = boxes.dims;
+  const uint32_t n = boxes.count;
+  for (BoxArray *a : {&s.pre, &s.suf}) {
+    a->dims = d;
+    a->count = n;
+    a->lo.resize(size_t{n} * d);
+    a->hi.resize(size_t{n} * d);
+  }
+  for (uint32_t j = 0; j < n; j++) {
+    const uint32_t e = s.order[j];
+    for (uint32_t i = 0; i < d; i++) {
+      double lo = boxes.lo_of(e)[i];
+      double hi = boxes.hi_of(e)[i];
+      if (j > 0) {
+        lo = std::min(lo, s.pre.lo[size_t{j - 1} * d + i]);
+        hi = std::max(hi, s.pre.hi[size_t{j - 1} * d + i]);
       }
+      s.pre.lo[size_t{j} * d + i] = lo;
+      s.pre.hi[size_t{j} * d + i] = hi;
     }
   }
-
-  constexpr uint8_t kUnassigned = 2;
-  std::vector<uint8_t> group(n, kUnassigned);
-  Box cover[2] = {boxes[seed[0]], boxes[seed[1]]};
-  uint32_t count[2] = {1, 1};
-  group[seed[0]] = 0;
-  group[seed[1]] = 1;
-  uint32_t remaining = n - 2;
-
-  while (remaining > 0) {
-    // A group that needs every remaining box to reach min_fill takes them.
-    for (uint8_t g = 0; g < 2; g++) {
-      if (count[g] + remaining <= min_fill) {
-        for (uint32_t i = 0; i < n; i++) {
-          if (group[i] == kUnassigned) group[i] = g;
-        }
-        return group;
+  for (uint32_t j = n; j-- > 0;) {
+    const uint32_t e = s.order[j];
+    for (uint32_t i = 0; i < d; i++) {
+      double lo = boxes.lo_of(e)[i];
+      double hi = boxes.hi_of(e)[i];
+      if (j + 1 < n) {
+        lo = std::min(lo, s.suf.lo[size_t{j + 1} * d + i]);
+        hi = std::max(hi, s.suf.hi[size_t{j + 1} * d + i]);
       }
+      s.suf.lo[size_t{j} * d + i] = lo;
+      s.suf.hi[size_t{j} * d + i] = hi;
     }
-
-    // Next: the box with the strongest preference for one group.
-    uint32_t pick = n;
-    double pick_diff = -1.0;
-    double grow[2] = {0.0, 0.0};
-    for (uint32_t i = 0; i < n; i++) {
-      if (group[i] != kUnassigned) continue;
-      const double g0 = union_margin(cover[0], boxes[i]) - margin(cover[0]);
-      const double g1 = union_margin(cover[1], boxes[i]) - margin(cover[1]);
-      const double diff = std::fabs(g0 - g1);
-      if (pick == n || diff > pick_diff) {
-        pick = i;
-        pick_diff = diff;
-        grow[0] = g0;
-        grow[1] = g1;
-      }
-    }
-
-    uint8_t g;
-    if (grow[0] != grow[1]) {
-      g = grow[0] < grow[1] ? 0 : 1;
-    } else {
-      const double m0 = margin(cover[0]);
-      const double m1 = margin(cover[1]);
-      if (m0 != m1)
-        g = m0 < m1 ? 0 : 1;
-      else
-        g = count[0] <= count[1] ? 0 : 1;
-    }
-    group[pick] = g;
-    extend(cover[g], boxes[pick]);
-    count[g]++;
-    remaining--;
   }
-  return group;
 }
 
-Box cover_of(const std::vector<Box> &boxes, const std::vector<uint8_t> &group,
-             uint8_t g) {
-  Box cover;
-  bool first = true;
-  for (size_t i = 0; i < boxes.size(); i++) {
-    if (group[i] != g) continue;
-    if (first) {
-      cover = boxes[i];
-      first = false;
-    } else {
-      extend(cover, boxes[i]);
+double margin_of(const double *lo, const double *hi, uint32_t dims) {
+  double m = 0.0;
+  for (uint32_t i = 0; i < dims; i++) m += hi[i] - lo[i];
+  return m;
+}
+
+// The best first-group size k in [m, n - m] for one ordering: least overlap of
+// the two groups, then least total size, then the smallest k. Returns false if
+// a size is not finite.
+bool best_distribution(const SplitOrder &s, uint32_t m, Measure measure,
+                       uint32_t *best_k, double *best_overlap,
+                       double *best_size) {
+  const uint32_t d = s.pre.dims;
+  const uint32_t n = s.pre.count;
+  for (uint32_t k = m; k <= n - m; k++) {
+    const double *a_lo = s.pre.lo_of(k - 1);
+    const double *a_hi = s.pre.hi_of(k - 1);
+    const double *b_lo = s.suf.lo_of(k);
+    const double *b_hi = s.suf.hi_of(k);
+    const double overlap = overlap_size(a_lo, a_hi, b_lo, b_hi, d, measure);
+    const double size =
+        box_size(a_lo, a_hi, d, measure) + box_size(b_lo, b_hi, d, measure);
+    if (!std::isfinite(overlap) || !std::isfinite(size)) return false;
+    if (k == m || overlap < *best_overlap ||
+        (overlap == *best_overlap && size < *best_size)) {
+      *best_k = k;
+      *best_overlap = overlap;
+      *best_size = size;
     }
   }
+  return true;
+}
+
+// How to split the entries of a full node: the first k entries of order stay
+// on the node's page, the rest move to a new page.
+struct SplitPlan {
+  std::vector<uint32_t> order;
+  uint32_t k = 0;
+};
+
+// The R*-tree split of boxes, the entries of a node of the given capacity
+// and the one that overflowed it. The axis is the one whose orderings (by
+// lower, then upper bound, and by upper, then lower bound) give the least sum
+// of margins over all distributions; on it, the distribution whose two groups
+// overlap least, then have the least total size, by volume, or by margin when
+// a volume is not finite or the best distribution of both orderings has
+// volume 0. Each group gets at least kMinFill of the capacity. Ties go to the
+// earlier axis, the ordering by lower bound, and the smaller first group.
+SplitPlan rstar_split(const std::vector<Box> &boxes, uint32_t capacity) {
+  BoxArray all;
+  all.dims = boxes.front().dims();
+  all.count = static_cast<uint32_t>(boxes.size());
+  const uint32_t d = all.dims;
+  const uint32_t n = all.count;
+  all.lo.reserve(size_t{n} * d);
+  all.hi.reserve(size_t{n} * d);
+  for (const Box &b : boxes) {
+    all.lo.insert(all.lo.end(), b.lo.begin(), b.lo.end());
+    all.hi.insert(all.hi.end(), b.hi.begin(), b.hi.end());
+  }
+  const uint32_t m = std::min(
+      std::max<uint32_t>(
+          1, static_cast<uint32_t>(std::ceil(kMinFill * capacity))),
+      n / 2);
+
+  SplitOrder best[2];
+  double best_sum = std::numeric_limits<double>::infinity();
+  SplitOrder cur[2];
+  for (uint32_t axis = 0; axis < d; axis++) {
+    double sum = 0.0;
+    for (int by_hi = 0; by_hi < 2; by_hi++) {
+      SplitOrder &s = cur[by_hi];
+      s.order.resize(n);
+      for (uint32_t j = 0; j < n; j++) s.order[j] = j;
+      const std::vector<double> &first = by_hi ? all.hi : all.lo;
+      const std::vector<double> &second = by_hi ? all.lo : all.hi;
+      std::stable_sort(s.order.begin(), s.order.end(),
+                       [&](uint32_t a, uint32_t b) {
+                         const double fa = first[size_t{a} * d + axis];
+                         const double fb = first[size_t{b} * d + axis];
+                         if (fa != fb) return fa < fb;
+                         return second[size_t{a} * d + axis] <
+                                second[size_t{b} * d + axis];
+                       });
+      sweep(all, s);
+      for (uint32_t k = m; k <= n - m; k++)
+        sum += margin_of(s.pre.lo_of(k - 1), s.pre.hi_of(k - 1), d) +
+               margin_of(s.suf.lo_of(k), s.suf.hi_of(k), d);
+    }
+    if (axis == 0 || sum < best_sum) {
+      best_sum = sum;
+      std::swap(best[0], cur[0]);
+      std::swap(best[1], cur[1]);
+    }
+  }
+
+  SplitPlan plan;
+  for (Measure measure : {Measure::VOLUME, Measure::MARGIN}) {
+    uint32_t k[2];
+    double overlap[2];
+    double size[2];
+    if (!best_distribution(best[0], m, measure, &k[0], &overlap[0], &size[0]) ||
+        !best_distribution(best[1], m, measure, &k[1], &overlap[1], &size[1]))
+      continue;
+    // Overlap and size 0 for the best of both orderings: volume does not tell
+    // the distributions apart.
+    if (measure == Measure::VOLUME && overlap[0] == 0.0 &&
+        overlap[1] == 0.0 && size[0] == 0.0 && size[1] == 0.0)
+      continue;
+    const int pick =
+        overlap[1] < overlap[0] || (overlap[1] == overlap[0] && size[1] < size[0])
+            ? 1
+            : 0;
+    plan.order = best[pick].order;
+    plan.k = k[pick];
+    return plan;
+  }
+  // Margins of finite boxes are finite; reached only if they overflow.
+  plan.order = best[0].order;
+  plan.k = m;
+  return plan;
+}
+
+// The box covering boxes order[from] to order[to - 1].
+Box cover_of(const std::vector<Box> &boxes, const std::vector<uint32_t> &order,
+             uint32_t from, uint32_t to) {
+  Box cover = boxes[order[from]];
+  for (uint32_t j = from + 1; j < to; j++) extend(cover, boxes[order[j]]);
   return cover;
 }
 
@@ -743,17 +954,17 @@ bool tree_insert(RtreeIndex &rt, const Bytes &entry, const Box &box, char *err,
         return fail(err, err_len, "invalid cube value on page %u", node.ref);
     }
     boxes[node.count] = pending_box;
-    const std::vector<uint8_t> group =
-        quadratic_split(boxes, std::max<uint32_t>(1, n * 2 / 5));
+    const SplitPlan plan = rstar_split(boxes, cap);
 
     Node halves[2];
     for (Node &half : halves) {
       half.level = node.level;
       half.slot_size = node.slot_size;
     }
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t j = 0; j < n; j++) {
+      const uint32_t i = plan.order[j];
       const unsigned char *src = i < node.count ? node.slot(i) : pending.data();
-      Node &half = halves[group[i]];
+      Node &half = halves[j < plan.k ? 0 : 1];
       half.slots.insert(half.slots.end(), src, src + node.slot_size);
       half.count++;
     }
@@ -765,8 +976,8 @@ bool tree_insert(RtreeIndex &rt, const Bytes &entry, const Box &box, char *err,
     write_node(sibling, halves[1], mtr);
 
     child_split = true;
-    child_box = cover_of(boxes, group, 0);
-    pending_box = cover_of(boxes, group, 1);
+    child_box = cover_of(boxes, plan.order, 0, plan.k);
+    pending_box = cover_of(boxes, plan.order, plan.k, n);
     pending.assign(geo.node_slot, 0);
     set_node_entry(geo, pending.data(), halves[1].ref, pending_box);
     has_pending = true;
