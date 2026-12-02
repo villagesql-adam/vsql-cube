@@ -496,6 +496,25 @@ SELECT cube_distance(c, c) FROM t_bounds;
 cube_distance(c, c)
 0
 DROP TABLE t_bounds;
+CREATE TABLE t_far (a `cube`(1) NOT NULL, b `cube`(1) NOT NULL);
+INSERT INTO t_far VALUES ('(1.7e308)', '(-1.7e308)');
+SELECT cube_distance(a, b) FROM t_far;
+ERROR HY000: VDF error in function 'cube_distance': cube_distance: result out of range
+SELECT cube_taxicab_distance(a, b) FROM t_far;
+ERROR HY000: VDF error in function 'cube_taxicab_distance': cube_taxicab_distance: result out of range
+SELECT cube_chebyshev_distance(a, b) FROM t_far;
+ERROR HY000: VDF error in function 'cube_chebyshev_distance': cube_chebyshev_distance: result out of range
+DROP TABLE t_far;
+CREATE TABLE t_far (a `cube`(2) NOT NULL, b `cube`(2) NOT NULL);
+INSERT INTO t_far VALUES ('(1e308, 1e308)', '(0, 0)');
+SELECT cube_distance(a, b) FROM t_far;
+ERROR HY000: VDF error in function 'cube_distance': cube_distance: result out of range
+SELECT cube_taxicab_distance(a, b) FROM t_far;
+ERROR HY000: VDF error in function 'cube_taxicab_distance': cube_taxicab_distance: result out of range
+SELECT cube_chebyshev_distance(a, b) FROM t_far;
+cube_chebyshev_distance(a, b)
+1e308
+DROP TABLE t_far;
 CREATE TABLE t_agg_bounds (c `cube`(3) NOT NULL);
 INSERT INTO t_agg_bounds VALUES ('(1, 2, 3)');
 INSERT INTO t_agg_bounds VALUES ('(4, 5, 6)');

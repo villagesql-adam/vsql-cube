@@ -107,6 +107,21 @@ FROM tm ORDER BY cube_chebyshev_distance(c, '(0,0)') LIMIT 3;
 DROP TABLE tm;
 
 --echo #
+--echo # A distance too large for a DOUBLE
+--echo #
+
+CREATE TABLE tf (id INT PRIMARY KEY, c `cube`(2) NOT NULL);
+CREATE INDEX idx_c ON tf (c) USING EXTENDED(vsql_cube.rtree);
+INSERT INTO tf VALUES (1, '(2e154,0)'), (2, '(0,0)'), (3, '(5,0)');
+--echo # The index scan ranks the row that overflows last and raises no error.
+--echo # Expected: 2, 3, 1
+SELECT id FROM tf ORDER BY cube_distance(c, '(0,0)') LIMIT 3;
+--echo # A full scan calls cube_distance on every row, which raises the error.
+--error 3200
+SELECT id FROM tf IGNORE INDEX (idx_c) ORDER BY cube_distance(c, '(0,0)') LIMIT 3;
+DROP TABLE tf;
+
+--echo #
 --echo # DML
 --echo #
 

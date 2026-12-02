@@ -170,7 +170,7 @@ DROP TABLE t;
 
 ### Distance Functions
 
-These replace PostgreSQL's distance operators (`<->`, `<#>`, `<=>`). For box inputs, distance is 0 if they overlap — measured between nearest faces otherwise.
+These replace PostgreSQL's distance operators (`<->`, `<#>`, `<=>`). For box inputs, distance is 0 if they overlap — measured between nearest faces otherwise. A distance too large for a `DOUBLE` raises an error (`result out of range`); for `cube_distance` the limit is about 1.3e154, because it sums squares.
 
 | Function | Distance metric |
 |----------|----------------|
@@ -337,7 +337,9 @@ CREATE INDEX idx_l1 ON t (c cube_rtree_l1) USING EXTENDED(vsql_cube.rtree);
 
 The query must order by the distance function alone, ascending, with a
 `LIMIT`. Rows whose cube is NULL are not in the index, so an index scan does not
-return them.
+return them. An index scan returns a row whose distance is too large for a
+`DOUBLE` last, and does not raise the `result out of range` error that the
+distance function raises.
 
 ## Testing
 

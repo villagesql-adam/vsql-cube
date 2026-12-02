@@ -1344,6 +1344,16 @@ static inline double interval_gap(double a_lo, double a_hi,
   return gap > 0.0 ? gap : 0.0;
 }
 
+// A distance too large for a DOUBLE comes out as inf, which reaches the client
+// as 0 and would rank the farthest cube as the nearest. Raise an error instead.
+static void set_distance(RealResult &r, const char *fn, double d) {
+  if (!std::isfinite(d)) {
+    r.error(std::string(fn) + ": result out of range");
+    return;
+  }
+  r.set(d);
+}
+
 // CUBE_DISTANCE(a, b) → REAL  (Euclidean / L2)
 void cube_distance_impl(CustomArg a_arg, CustomArg b_arg, RealResult r) {
   try {
@@ -1358,13 +1368,16 @@ void cube_distance_impl(CustomArg a_arg, CustomArg b_arg, RealResult r) {
     cube_from_buf(as.data(), a_slots, &a);
     cube_from_buf(bs.data(), b_slots, &b);
     int nd = max_dim(a, b);
+    // The R-tree ranks by this same sum of squares (MetricL2 in cube_rtree.cc),
+    // so a full scan and an index scan order rows alike. A distance past about
+    // 1.3e154 makes the sum inf, which raises the error.
     double sum = 0.0;
     for (int i = 0; i < nd; i++) {
       double g = interval_gap(cube_ll(a, i), cube_ur(a, i),
                               cube_ll(b, i), cube_ur(b, i));
       sum += g * g;
     }
-    r.set(sqrt(sum));
+    set_distance(r, "cube_distance", sqrt(sum));
   } catch (...) {
     r.error("cube_distance: internal error");
   }
@@ -1389,7 +1402,7 @@ void cube_taxicab_distance_impl(CustomArg a_arg, CustomArg b_arg, RealResult r) 
       sum += interval_gap(cube_ll(a, i), cube_ur(a, i),
                           cube_ll(b, i), cube_ur(b, i));
     }
-    r.set(sum);
+    set_distance(r, "cube_taxicab_distance", sum);
   } catch (...) {
     r.error("cube_taxicab_distance: internal error");
   }
@@ -1416,7 +1429,7 @@ void cube_chebyshev_distance_impl(CustomArg a_arg, CustomArg b_arg,
                               cube_ll(b, i), cube_ur(b, i));
       if (g > mx) mx = g;
     }
-    r.set(mx);
+    set_distance(r, "cube_chebyshev_distance", mx);
   } catch (...) {
     r.error("cube_chebyshev_distance: internal error");
   }

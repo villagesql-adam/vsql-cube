@@ -102,6 +102,23 @@ id	d
 2	4
 DROP TABLE tm;
 #
+# A distance too large for a DOUBLE
+#
+CREATE TABLE tf (id INT PRIMARY KEY, c `cube`(2) NOT NULL);
+CREATE INDEX idx_c ON tf (c) USING EXTENDED(vsql_cube.rtree);
+INSERT INTO tf VALUES (1, '(2e154,0)'), (2, '(0,0)'), (3, '(5,0)');
+# The index scan ranks the row that overflows last and raises no error.
+# Expected: 2, 3, 1
+SELECT id FROM tf ORDER BY cube_distance(c, '(0,0)') LIMIT 3;
+id
+2
+3
+1
+# A full scan calls cube_distance on every row, which raises the error.
+SELECT id FROM tf IGNORE INDEX (idx_c) ORDER BY cube_distance(c, '(0,0)') LIMIT 3;
+ERROR HY000: VDF error in function 'cube_distance': cube_distance: result out of range
+DROP TABLE tf;
+#
 # DML
 #
 # UPDATE moves a row; it must be found at its new place only.
