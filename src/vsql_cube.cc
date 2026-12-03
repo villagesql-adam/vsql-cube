@@ -301,10 +301,14 @@ static bool cube_parse(const char *from, size_t from_len, CubeData *c) {
 // String Formatting
 // =============================================================================
 
-// Format a double without trailing zeros (like PostgreSQL %g)
+// Format a double with the fewest digits (15 to 17) that read back as the same
+// value. The server stores a cube literal in a view as this text and encodes
+// it again when the view runs, so the text must parse to the same bits.
 static int fmt_double(char *buf, size_t size, double v) {
-  // Use %.15g: up to 15 significant digits, strips trailing zeros
-  return snprintf(buf, size, "%.15g", v);
+  for (int digits = 15;; digits++) {
+    int n = snprintf(buf, size, "%.*g", digits, v);
+    if (digits == 17 || strtod(buf, nullptr) == v) return n;
+  }
 }
 
 // Build the string representation of a CubeData into buf.

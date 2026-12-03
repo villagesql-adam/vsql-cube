@@ -602,6 +602,26 @@ id	cube_to_string(c)
 2	(1e+308)
 DROP TABLE _tinf;
 #
+# Text form reads back as the same value
+#
+CREATE TABLE _trt (id INT PRIMARY KEY, c `cube`(1));
+INSERT INTO _trt VALUES
+(1, '(0.1)'),
+(2, '(123456789.123456789)'),
+(3, '(0.3333333333333333)');
+SELECT id, cube_to_string(c) FROM _trt ORDER BY id;
+id	cube_to_string(c)
+1	(0.1)
+2	(123456789.12345679)
+3	(0.3333333333333333)
+CREATE VIEW _vrt AS
+SELECT id FROM _trt WHERE c = '(123456789.123456789)';
+SELECT * FROM _vrt;
+id
+2
+DROP VIEW _vrt;
+DROP TABLE _trt;
+#
 # Cleanup
 #
 DROP TABLE _ta, _tab;

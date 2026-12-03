@@ -110,54 +110,22 @@ This extension uses the Protocol V5 stable SDK throughout. Key patterns:
 
 ### Custom type registration
 
-`cube_int_to_params` and `cube_resolve_params` are registered as separate VDFs (using
-`make_int_to_params<>` and `make_resolve_params<>`) **before** the type, then referenced by
-name in the type builder. This uses the string-based API in `type_builder.h`.
+The `CUBE` type is defined with `make_type<kCubeName>()` in `src/vsql_cube.cc`; read the builder
+chain there for the current registration. Points to keep:
 
-`persisted_length(-1)` is required to enable `cube(N)` parameterized DDL syntax. A non-negative
-value causes the server to treat the type as fixed-length and reject `TYPE(N)`. With `-1` and
-`int_to_params` registered, bare `cube` (without explicit N) is also rejected — always use
-`` `cube`(N) `` in DDL (e.g., `` `cube`(32) ``).
+- `persisted_length(-1)` with `int_to_params` and `resolve_params` enables `cube(N)` DDL and
+  rejects a bare `cube`.
+- `intrinsic_default_str("(0)")` is required. The server encodes it when a statement first uses
+  the type, and the encode rejects the empty string the server would use otherwise.
+- The text from `cube_decode` must parse back through `cube_encode` to the same bits. A view
+  stores a cube literal as that text and encodes it again when the view runs, so a lossy format
+  makes the view compare against a different value. `fmt_double` prints 15 to 17 significant
+  digits for this reason.
 
-```cpp
-// Register parameter VDFs BEFORE the type
-.func(make_int_to_params<&cube_int_to_params>("cube::int_to_params"))
-.func(make_resolve_params<&cube_resolve_params>("cube::resolve_params"))
+### buffer_size for CUBE-returning VDFs
 
-.type(make_type(CUBE)
-  .persisted_length(-1)  // required: enables cube(N) syntax; bare cube rejected
-  .max_decode_buffer_length(static_cast<int64_t>(kMaxDecodeLen))
-  .params<CubeParams, &CubeParams::parse>()
-  .int_to_params("cube::int_to_params")    // string name referencing the VDF above
-  .resolve_params("cube::resolve_params")  // string name referencing the VDF above
-  .encode(&cube_encode)
-  .decode(&cube_decode)
-  .compare(&cube_compare)
-  .intrinsic_default_str("(0)")
-  .build())
-```
-
-`intrinsic_default_str` is required. At type initialization the server calls `encode()` on it.
-Without this, the server falls back to `encode("")`, which this extension rejects (empty strings
-are invalid cube syntax).
-
-`.params<>()` must appear before `.resolve_params<>()`. `cube_int_to_params` converts the bare
-integer syntax `cube(32)` into the `{"n": "32"}` map that `cube_resolve_params` receives.
-
-### buffer_size is required for all CUBE-returning VDFs
-
-The default buffer is 256 bytes. Every VDF returning CUBE must set `.buffer_size(kMaxStorageSize)`
-(1608 bytes — the maximum possible cube size). The framework uses this as the allocation ceiling;
-actual bytes written is controlled by `result->actual_len` in `set_cube_result`. Forgetting this
-causes NULL returns with no error.
-
-```cpp
-.func(make_func<&cube_point_impl>("cube_point")
-  .returns(CUBE).param(REAL).buffer_size(kMaxStorageSize).deterministic().build())
-```
-
-The `from_string<>` and `to_string<>` builder shortcuts hardcode `buffer_size=0` (256-byte
-default) and cannot be used for this type. Use explicit VDF implementations instead.
+Every VDF that returns CUBE sets `.buffer_size(kMaxStorageSize)`, the largest possible cube.
+`cube_to_string` sets `.buffer_size(kMaxDecodeLen)`.
 
 ### Determinism
 
@@ -202,18 +170,18 @@ void cube_agg_result(const CubeAggState &state, CustomResultWith<CubeParams> out
 
 ### Typed aggregate arg wrappers
 
-`cube_agg` accumulates `villagesql::CustomArg` (CUBE inputs); `cube_scalar_agg` accumulates
-`villagesql::RealArg` (REAL inputs). Both are in the `villagesql::` namespace directly — there
-is no `villagesql::func_types::` sub-namespace.
+`cube_agg` accumulates `CustomArg` (CUBE inputs); `cube_scalar_agg` accumulates `RealArg`
+(REAL inputs). Both come from the `vsql` namespace, which the source opens with
+`using namespace vsql;`.
 
 ```cpp
-void cube_agg_accumulate(CubeAggState &state, villagesql::CustomArg arg) {
+void cube_agg_accumulate(CubeAggState &state, CustomArg arg) {
   if (arg.is_null()) return;
   auto span = arg.value();  // Span<const unsigned char>
   ...
 }
 
-void cube_scalar_agg_accumulate(CubeScalarAggState &state, villagesql::RealArg arg) {
+void cube_scalar_agg_accumulate(CubeScalarAggState &state, RealArg arg) {
   double v = arg.value();  // server skips NULL rows before calling accumulate for RealArg
   ...
 }

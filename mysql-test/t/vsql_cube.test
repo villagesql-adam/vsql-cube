@@ -581,6 +581,24 @@ SELECT id, cube_to_string(c) FROM _tinf ORDER BY id;
 DROP TABLE _tinf;
 
 --echo #
+--echo # Text form reads back as the same value
+--echo #
+
+# A view stores a cube literal as its text form and parses it again when the
+# view runs, so a value that needs 16 or 17 digits must print them.
+CREATE TABLE _trt (id INT PRIMARY KEY, c `cube`(1));
+INSERT INTO _trt VALUES
+  (1, '(0.1)'),
+  (2, '(123456789.123456789)'),
+  (3, '(0.3333333333333333)');
+SELECT id, cube_to_string(c) FROM _trt ORDER BY id;
+CREATE VIEW _vrt AS
+  SELECT id FROM _trt WHERE c = '(123456789.123456789)';
+SELECT * FROM _vrt;
+DROP VIEW _vrt;
+DROP TABLE _trt;
+
+--echo #
 --echo # Cleanup
 --echo #
 
